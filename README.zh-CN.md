@@ -164,6 +164,7 @@ bk c 2 1h
 - [安全模型](SECURITY.md)
 - [多机部署](docs/CLUSTER.md)
 - [监测数据格式](docs/TELEMETRY.md)
+- [NAS 显存占用提醒](docs/GPU_OCCUPANCY_ALERTS.zh-CN.md) · `bk-alerts demo`
 - [发布流程](docs/RELEASING.md)
 
 本项目采用 [Apache-2.0](LICENSE) 许可证。

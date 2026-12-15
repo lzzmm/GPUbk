@@ -2,6 +2,7 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 from bk.config import Config
 from bk.mcp_server import BkMcpBackend, create_mcp_server
@@ -19,7 +20,9 @@ except ImportError:
 @unittest.skipUnless(MCP_AVAILABLE, "install the mcp extra to run protocol integration tests")
 class McpProtocolIntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def test_in_memory_client_lists_and_calls_structured_tools(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        devices = Path(__file__).parent / "fixtures" / "two_idle_gpus.json"
+        with (tempfile.TemporaryDirectory() as tmp,
+              mock.patch.dict("os.environ", {"BK_GPU_SIM_FILE": str(devices)})):
             data_dir = Path(tmp) / "data"
             config = Config(
                 data_dir=data_dir,

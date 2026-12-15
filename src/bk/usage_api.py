@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from .config import Config
@@ -10,14 +10,18 @@ from .usage_schema import (
     RESOLUTIONS,
     TIER_FOR_RESOLUTION,
     USAGE_API_VERSION,
+    add_sm_details,
     aggregate_rollups,
     parse_resolution,
     resolution_label,
+    rollup_bucket_key,
+    sm_observations,
 )
-from .usage_store import UsageAuditStore, UsageRetentionPolicy
+from .usage_store import RollupScan, UsageAuditStore, UsageRetentionPolicy
 
 
 MAX_QUERY_RECORDS = 200_000
+MAX_QUERY_SCAN_RECORDS = 2_000_000
 
 
 class UsageQueryService:
@@ -54,7 +58,7 @@ class UsageQueryService:
             if resolution == "auto"
             else parse_resolution(resolution)
         )
-        records, truncated = self._records(
+        records, truncated, _ = self._records(
             normalized_start,
             normalized_end,
             resolution_seconds,
@@ -150,6 +154,7 @@ class UsageQueryService:
         end: Optional[datetime] = None,
         resolution: str = "auto",
         uid: Optional[int] = None,
+        gpu: Optional[int] = None,
         limit: int = 1000,
         redact_labels: bool = False,
     ) -> dict:
@@ -162,12 +167,12 @@ class UsageQueryService:
             if resolution == "auto"
             else parse_resolution(resolution)
         )
-        records, truncated = self._records(
+        records, truncated, has_samples = self._records(
             normalized_start,
             normalized_end,
             resolution_seconds,
             uid,
-            None,
+            gpu,
             MAX_QUERY_RECORDS,
         )
         workloads = self.store.workloads()
@@ -175,16 +180,18 @@ class UsageQueryService:
         if len(summaries) > limit:
             summaries = summaries[:limit]
             truncated = True
+            self.store.last_warnings.append("User result limit reached. Some users are omitted.")
         coverage = _sample_coverage(records, normalized_start, normalized_end)
-        if uid is not None and not records:
+        if uid is not None and not records and not truncated:
             coverage.update(
                 {
-                    "store_has_samples": self._has_any_rollup(normalized_start, normalized_end),
+                    "store_has_samples": has_samples,
                     "matching_process_event": next(
                         self.store.iter_events(
                             start=normalized_start,
-                            end=normalized_end,
+                            end=normalized_end - timedelta(microseconds=1),
                             uid=uid,
+                            gpu=gpu,
                             limit=1,
                             newest_first=True,
                         ),
@@ -208,6 +215,7 @@ class UsageQueryService:
                 "resolution": resolution_label(resolution_seconds),
                 "resolution_seconds": resolution_seconds,
                 "uid": uid,
+                "gpu": gpu,
                 "limit": limit,
             },
             "coverage": coverage,
@@ -217,24 +225,11 @@ class UsageQueryService:
             "notes": [
                 "SM and process memory are attributed from per-process NVML samples.",
                 "Whole-device utilization is intentionally not divided between shared users.",
+                "SM coverage counts valid readings (including known idle zeros) over stored samples.",
+                "GPU seconds estimate observed samples times the sampling interval.",
                 "Missing history means not sampled; it is never interpreted as zero utilization.",
             ],
         }
-
-    def _has_any_rollup(self, start: datetime, end: datetime) -> bool:
-        for tier in dict.fromkeys(TIER_FOR_RESOLUTION.values()):
-            if next(
-                self.store.iter_rollups(
-                    tier,
-                    start=start,
-                    end=end,
-                    limit=1,
-                    newest_first=True,
-                ),
-                None,
-            ) is not None:
-                return True
-        return False
 
     def capabilities(self) -> dict:
         policy = UsageRetentionPolicy.from_config(self.config)
@@ -301,52 +296,116 @@ class UsageQueryService:
         uid: Optional[int],
         gpu: Optional[int],
         limit: int,
-    ) -> tuple[List[dict], bool]:
-        target_tier = TIER_FOR_RESOLUTION[resolution_seconds]
-        selected = list(
-            self.store.iter_rollups(
-                target_tier,
-                start=start,
-                end=end,
-                uid=uid,
-                gpu=gpu,
-                limit=MAX_QUERY_RECORDS + 1,
-            )
-        )
-        by_key = {_rollup_key(record): record for record in selected}
+    ) -> tuple[List[dict], bool, bool]:
+        # Only replace whole buckets. Rows sharing a tier can be independent
+        # reservation fragments, even when they have the same start and UID.
+        scan = RollupScan(MAX_QUERY_SCAN_RECORDS)
+        remaining = MAX_QUERY_RECORDS
+        exhausted = False
+        tiers: Dict[int, Dict[tuple, List[dict]]] = {}
+        full: Dict[int, set] = {}
 
-        finer = [seconds for seconds in sorted(TIER_FOR_RESOLUTION, reverse=True) if seconds < resolution_seconds]
-        fallback_start = start
-        if selected:
-            current_day_start = datetime.fromtimestamp(
-                int(end.timestamp()) - (int(end.timestamp()) % RESOLUTIONS["1d"]),
-                timezone.utc,
-            )
-            fallback_start = max(start, current_day_start)
-            if fallback_start >= end:
-                finer = []
-        for finer_seconds in finer:
-            tier = TIER_FOR_RESOLUTION[finer_seconds]
-            source = list(
-                self.store.iter_rollups(
-                    tier,
-                    start=fallback_start,
-                    end=end,
-                    uid=uid,
-                    gpu=gpu,
-                    limit=MAX_QUERY_RECORDS + 1,
-                )
-            )
-            if not source:
+        def fully_covered(record: dict) -> bool:
+            return any(rollup_bucket_key(record, width) in keys for width, keys in full.items())
+
+        for width in sorted(TIER_FOR_RESOLUTION, reverse=True):
+            if width > resolution_seconds:
                 continue
-            for record in aggregate_rollups(source, resolution_seconds):
-                by_key.setdefault(_rollup_key(record), record)
-            if len(source) > MAX_QUERY_RECORDS:
+            groups: Dict[tuple, List[dict]] = {}
+            for record in self.store.iter_rollups(
+                TIER_FOR_RESOLUTION[width], start=start, end=end, uid=uid, gpu=gpu,
+                limit=remaining + 1, skip=fully_covered if full else None, scan=scan,
+            ):
+                if not remaining:
+                    exhausted = True
+                    break
+                remaining -= 1
+                groups.setdefault(rollup_bucket_key(record, width), []).append(record)
+            if groups:
+                tiers[width] = groups
+            if exhausted or scan.truncated:
+                exhausted = True
                 break
+            if width > RESOLUTIONS["1m"]:
+                keys = {k for k, rows in groups.items() if _observed(rows) >= width}
+                if keys:
+                    full[width] = keys
 
-        records = sorted(by_key.values(), key=_rollup_sort_key)
-        truncated = len(records) > limit
-        return records[:limit], truncated
+        selected = _resolve_tiers(tiers, resolution_seconds)
+        selected.sort(key=_rollup_sort_key)
+        # Backfilled rows keep their UTC bucket coordinates. Mark a clipped
+        # output explicitly so consumers do not assume a full observation.
+        if resolution_seconds > RESOLUTIONS["1m"] and (
+            start.timestamp() % resolution_seconds or end.timestamp() % resolution_seconds
+        ):
+            for row in selected:
+                if parse_iso(str(row["window_start"])) < start or parse_iso(str(row["window_end"])) > end:
+                    row["partial"] = True
+        if exhausted:
+            self.store.last_warnings.append(
+                "Usage source record limit reached. Totals are incomplete. Narrow the time range."
+            )
+        elif len(selected) > limit:
+            self.store.last_warnings.append("Sample result limit reached. Only the earliest rows are shown.")
+        elif not selected:
+            self.store.last_warnings.append(
+                "No matching samples at this resolution or finer. Unsampled usage is unknown."
+            )
+        days = UsageRetentionPolicy.from_config(self.config).minute_days
+        if days > 0 and (utc_now().date() - start.date()).days > days:
+            self.store.last_warnings.append(
+                "The range extends beyond minute retention. Gaps may be impossible to fill and remain unknown."
+            )
+        partial_start = start.timestamp() % resolution_seconds != 0
+        if scan.clipped or (
+            partial_start and (not selected or parse_iso(str(selected[0]["window_start"])) > start)
+        ):
+            self.store.last_warnings.append(
+                "Boundary buckets use available finer records by start time. "
+                "Unresolved edges are unknown, and the last sample may extend past the cutoff."
+            )
+        return selected[:limit], exhausted or len(selected) > limit, scan.has_samples
+
+
+def _observed(rows: Sequence[dict]) -> float:
+    return sum(float(row.get("observed_seconds") or 0) for row in rows)
+
+
+def _more_complete(detail: Sequence[dict], stored: Sequence[dict]) -> bool:
+    if _observed(detail) <= _observed(stored):
+        return False
+    for metric in ("active_observed_seconds", "sample_count", "sm_sample_count"):
+        if sum(float(r.get(metric) or 0) for r in detail) < sum(float(r.get(metric) or 0) for r in stored):
+            return False
+    previous = {rid for r in stored for rid in r.get("reservation_ids", [])}
+    return previous.issubset(rid for r in detail for rid in r.get("reservation_ids", []))
+
+
+def _resolve_tiers(tiers: Dict[int, Dict[tuple, List[dict]]], target: int) -> List[dict]:
+    """Compare complete candidate sets, never add a parent to its children."""
+    detail: List[dict] = []
+    for width in sorted(tiers):
+        stored = tiers[width]
+        overlap: Dict[tuple, List[dict]] = {}
+        missing = []
+        for row in detail:
+            key = rollup_bucket_key(row, width)
+            if key in stored:
+                overlap.setdefault(key, []).append(row)
+            else:
+                missing.append(row)
+        for key, rows in overlap.items():
+            if _more_complete(rows, stored[key]):
+                del stored[key]
+                missing.extend(rows)
+        detail = missing
+        if width != target:
+            detail.extend(r for rows in stored.values() for r in rows)
+
+    selected = [r for rows in tiers.get(target, {}).values() for r in rows]
+    if detail:
+        selected.extend(aggregate_rollups(detail, target, separate_extensions=True))
+    return selected
 
 
 def auto_resolution(start: datetime, end: datetime) -> int:
@@ -429,7 +488,9 @@ def _summarize_users(records: Sequence[dict], workloads: Dict[int, dict], redact
                 "inferred_gpu_seconds": 0.0,
                 "ambiguous_gpu_seconds": 0.0,
                 "_sm_total": 0.0,
-                "_sm_samples": 0,
+                "sample_count": 0,
+                "active_sample_count": 0,
+                "sm_sample_count": 0,
                 "max_sm_percent": None,
                 "max_gpu_memory_mb": 0,
                 "gpus": set(),
@@ -465,10 +526,14 @@ def _summarize_users(records: Sequence[dict], workloads: Dict[int, dict], redact
         group["nodes"].add(node_id)
         group["devices"].add((node_id, int(record.get("gpu", -1))))
         group["statuses"][status] = group["statuses"].get(status, 0.0) + observed
-        sm_samples = max(0, int(record.get("sm_sample_count", 0)))
-        if record.get("avg_sm_percent") is not None:
-            group["_sm_total"] += float(record["avg_sm_percent"]) * sm_samples
-            group["_sm_samples"] += sm_samples
+        samples = max(0, int(record.get("sample_count", 0)))
+        group["sample_count"] += samples
+        group["active_sample_count"] += max(0, int(record.get("active_sample_count", 0)))
+        add_sm_details(group, record)
+        sm_samples, sm_mean = sm_observations(record)
+        if sm_mean is not None:
+            group["_sm_total"] += sm_mean * sm_samples
+            group["sm_sample_count"] += sm_samples
         if record.get("max_sm_percent") is not None:
             group["max_sm_percent"] = _max_optional(group["max_sm_percent"], record["max_sm_percent"])
         group["max_gpu_memory_mb"] = max(group["max_gpu_memory_mb"], int(record.get("max_gpu_memory_mb") or 0))
@@ -481,7 +546,8 @@ def _summarize_users(records: Sequence[dict], workloads: Dict[int, dict], redact
     result = []
     for uid in sorted(groups):
         group = groups[uid]
-        sm_samples = group.pop("_sm_samples")
+        sm_samples = group["sm_sample_count"]
+        group["sm_coverage"] = sm_samples / group["sample_count"] if group["sample_count"] else None
         sm_total = group.pop("_sm_total")
         workload_seconds = group.pop("workload_observed_seconds")
         group["avg_sm_percent"] = round(sm_total / sm_samples, 3) if sm_samples else None
@@ -518,6 +584,11 @@ def _summarize_users(records: Sequence[dict], workloads: Dict[int, dict], redact
 
 def _public_rollup(record: dict, workloads: Dict[int, dict], include: bool, redact: bool) -> dict:
     result = dict(record)
+    count = int(record.get("sample_count") or 0)
+    valid, mean = sm_observations(record)
+    result["sm_sample_count"] = valid
+    result["avg_sm_percent"] = mean
+    result["sm_coverage"] = valid / count if count else None
     if include:
         result["workloads"] = []
         for workload_id in record.get("workload_ids", []):
@@ -568,21 +639,15 @@ def _validate_limit(limit: int) -> None:
         raise ValueError(f"limit must be between 1 and {MAX_QUERY_RECORDS}")
 
 
-def _rollup_key(record: dict) -> tuple:
-    return (
-        str(record.get("window_start", "")),
-        int(record.get("gpu", -1)),
-        record.get("uid"),
-        str(record.get("status", "unknown")),
-    )
-
-
 def _rollup_sort_key(record: dict) -> tuple:
     return (
         parse_iso(str(record["window_start"])),
         int(record.get("gpu", -1)),
         -1 if record.get("uid") is None else int(record["uid"]),
         str(record.get("status", "unknown")),
+        record_node_id(record),
+        str(record.get("record_id") or ""),
+        tuple(sorted(str(value) for value in record.get("reservation_ids", []))),
     )
 
 

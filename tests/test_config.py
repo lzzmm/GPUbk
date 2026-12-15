@@ -62,7 +62,7 @@ class ConfigTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             with mock.patch.dict(
                 "os.environ",
-                {"XDG_DATA_HOME": tmp},
+                {"XDG_DATA_HOME": tmp, "BK_GPU_COUNT": "1"},
                 clear=True,
             ), mock.patch(
                 "bk.config.SYSTEM_CONFIG_FILE",
@@ -620,6 +620,7 @@ class ConfigTests(unittest.TestCase):
                 "os.environ",
                 {
                     "BK_DATA_DIR": tmp,
+                    "BK_GPU_COUNT": "1",
                     "BK_JOB_LOG_RETENTION_DAYS": "0",
                     "BK_JOB_LOG_MAX_MB": "8",
                     "BK_JOB_LOG_TOTAL_MAX_MB": "512",

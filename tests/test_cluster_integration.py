@@ -80,9 +80,12 @@ class ClusterProcessIntegrationTests(unittest.TestCase):
 
     def node_command(self, node, argv):
         environment = dict(os.environ)
+        environment.pop("BK_JOB_LOG_DIR", None)
+        environment.pop("BK_CONFIG_FILE", None)
         environment.update(
             {
                 "BK_CLUSTER_DISABLE": "1",
+                "BK_GPU_SIM_FILE": str(Path(__file__).resolve().parent / "fixtures" / "two_idle_gpus.json"),
                 "BK_DATA_DIR": str(self.root / node.name),
                 "BK_GPU_COUNT": "1",
                 "BK_MAX_SHARED_USERS": "2",

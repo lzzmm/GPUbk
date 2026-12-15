@@ -2756,6 +2756,8 @@ def _usage_summary_lines(
                 f"Reserved idle {format_usage_duration(idle)}",
             )
         )
+        if item.get("sm_sample_count") is not None and item.get("sample_count"):
+            lines.append(f"SM valid {item['sm_sample_count']}/{item['sample_count']} stored samples")
     else:
         rollup = max(1, int(collector.get("rollup_seconds", 60)))
         started_at = collector.get("started_at")
@@ -2782,11 +2784,13 @@ def _usage_summary_lines(
         else:
             lines.extend(
                 (
-                    "Usage history is unavailable because the monitor is not healthy.",
+                    "No matching records were found. Historical use remains unknown.",
                     "Run bk doctor --require-monitor or contact the administrator.",
                 )
             )
 
+    if users_payload.get("truncated") or samples_payload.get("truncated"):
+        lines.append("Usage query limit reached. Totals or trends may be incomplete.")
     daily_rows, weekly_rows = build_activity_trends(
         samples_payload.get("records", []),
         end,

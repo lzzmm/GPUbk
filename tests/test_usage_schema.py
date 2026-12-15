@@ -116,6 +116,24 @@ class UsageSchemaTests(unittest.TestCase):
             {"node-a", "node-b"},
         )
 
+    def test_sm_breakdown_round_trips_and_stays_unknown_for_mixed_legacy_data(self):
+        first = self._record("2030-01-01T12:00:00Z", 0, 10, 1)
+        fields = dict(sm_partial_sample_count=1, sm_no_process_sample_count=0, process_unknown_sample_count=0)
+        current = dict(first, sm_sample_count=1, **fields)
+        raw = encode_rollup(current)
+        self.assertFalse(unknown_storage_fields(raw, "rollups"))
+        decoded = decode_rollup(raw)
+        merged = aggregate_rollups([decoded, current], 300)[0]
+        self.assertEqual(merged["sm_partial_sample_count"], 2)
+        self.assertEqual(merged["sm_sample_count"], 2)
+        self.assertEqual(merged["avg_sm_percent"], 0)
+        self.assertEqual(decode_rollup(encode_rollup(merged))["sm_partial_sample_count"], 2)
+        for pair in ([first, current], [current, first]):
+            mixed = aggregate_rollups(pair, 300)[0]
+            self.assertEqual(mixed["sm_sample_count"], 3)
+            self.assertIsNone(mixed.get("sm_partial_sample_count"))
+            self.assertIsNone(decode_rollup(encode_rollup(mixed)).get("sm_no_process_sample_count"))
+
     def test_compactor_detects_future_storage_fields(self):
         self.assertEqual(unknown_storage_fields({"v": 1, "t": 1, "future": 9}, "rollups"), {"future"})
 

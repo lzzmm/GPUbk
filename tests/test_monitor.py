@@ -906,6 +906,39 @@ class UsageMonitorTests(unittest.TestCase):
             self.assertEqual(collector["reported_status"], "degraded")
             self.assertIsNone(collector.get("stopped_at"))
 
+    def test_partial_process_sm_and_missing_process_list_do_not_become_zero(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            self.write_ledger(data_dir, [
+                reservation("r", 1001, 0, self.now - timedelta(minutes=1), self.now + timedelta(minutes=5))
+            ])
+            config = Config(data_dir=data_dir, gpu_count=1)
+            store = UsageAuditStore(data_dir)
+            frames = iter(((0,), (None,), (25, 35), (80, None), (), None))
+
+            def snapshot(_config):
+                frame = next(frames)
+                processes = tuple(
+                    GpuProcessSnapshot(i + 10, 1001, "alice", "python a.py", 10, sm)
+                    for i, sm in enumerate(frame or ())
+                )
+                return [GpuSnapshot(0, "sim", processes=processes, source="simulation",
+                                    utilization_percent=95, process_telemetry_available=frame is not None)]
+
+            monitor = UsageMonitor(config, LedgerStore(data_dir), store, snapshot_provider=snapshot)
+            for i in range(6):
+                monitor.collect(self.now + timedelta(seconds=2 * i))
+            monitor.close(self.now + timedelta(seconds=12))
+            row = store.recent_rollups(1)[0]
+            self.assertEqual(row["sample_count"], 6)
+            self.assertEqual(row["active_sample_count"], 4)
+            self.assertEqual(row["sm_sample_count"], 3)  # zero, sum of 25+35, known idle
+            self.assertEqual(row["avg_sm_percent"], 20)
+            self.assertEqual(row["max_sm_percent"], 60)
+            self.assertEqual(row["sm_partial_sample_count"], 1)
+            self.assertEqual(row["sm_no_process_sample_count"], 1)
+            self.assertEqual(row["process_unknown_sample_count"], 1)
+
     def test_reserved_but_idle_user_is_present_in_rollup(self):
         with tempfile.TemporaryDirectory() as tmp:
             data_dir = Path(tmp)

@@ -1,0 +1,5 @@
+{
+  "host": "notify.example.invalid",
+  "port": 443,
+  "topic": "gpu-alerts"
+}

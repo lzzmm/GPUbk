@@ -2210,6 +2210,26 @@ class ClusterTests(unittest.TestCase):
         unmapped = [item for item in groups if not item["mapped"]]
         self.assertEqual(len(unmapped), 2)
 
+    def test_cluster_sm_uses_valid_counts_and_never_weights_missing_as_zero(self):
+        node = ClusterNode("gpu-a", "a" * 20, "ssh", "gpu-a", "/usr/bin/bk", 0, 8)
+        config = ClusterConfig(Path("/cluster.json"), (node,))
+        rows = [
+            dict(uid=10, avg_sm_percent=0, sm_sample_count=1, sample_count=1, sampled_gpu_seconds=2),
+            dict(uid=10, avg_sm_percent=60, sm_sample_count=2, sample_count=3, sampled_gpu_seconds=6),
+            dict(uid=10, avg_sm_percent=None, sm_sample_count=0, sample_count=2, sampled_gpu_seconds=4),
+            dict(uid=11, avg_sm_percent=None, sampled_gpu_seconds=60),
+            dict(uid=12, avg_sm_percent=30, sampled_gpu_seconds=30),
+            dict(uid=12, avg_sm_percent=None, sampled_gpu_seconds=60),
+        ]
+        replies = [NodeReply(node, {"users": [item]}, None) for item in rows]
+        current, missing, old = _aggregate_cluster_usage(config, replies)
+        self.assertEqual(current["avg_sm_percent"], 40)
+        self.assertEqual((current["sm_sample_count"], current["sample_count"]), (3, 6))
+        self.assertEqual(current["sm_coverage"], 0.5)
+        self.assertIsNone(missing["avg_sm_percent"])
+        self.assertIsNone(old["sm_coverage"])
+        self.assertEqual(old["avg_sm_percent"], 30)
+
     def test_usage_short_json_flags_are_local_and_forward_query_options(self):
         node = ClusterNode("gpu-a", "a" * 20, "ssh", "gpu-a", "/usr/bin/bk", 0, 8)
         config = ClusterConfig(Path("/cluster.json"), (node,))

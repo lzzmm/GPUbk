@@ -25,6 +25,16 @@ class UsageStoreTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
+    def test_rollups_exclude_end_and_events_keep_inclusive_end(self):
+        end = self.at + timedelta(minutes=1)
+        self.store.append_rollups([self._rollup_at(0), self._rollup_at(1)])
+        event = dict(self._event(None), timestamp=end.isoformat())
+        self.store.append_events([event])
+        rows = list(self.store.iter_rollups("minute", start=self.at, end=end))
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["window_start"], self._rollup_at(0)["window_start"])
+        self.assertEqual(len(list(self.store.iter_events(start=self.at, end=end))), 1)
+
     def test_writer_uses_versioned_daily_partitions_and_compact_objects(self):
         workload_id = self.store.register_workload(1001, describe_workload("python train.py --secret value"))
         self.store.append_events([self._event(workload_id)])
@@ -648,6 +658,15 @@ class UsageStoreTests(unittest.TestCase):
         incremental = self.store.migrate_legacy(dry_run=False)
         self.assertTrue(incremental["source_changed"])
         self.assertEqual(len(self.store.recent_events(10)), 2)
+
+    def test_legacy_tail_after_migration_does_not_repeat_earlier_rollups(self):
+        first = dict(self._rollup_at(0), reservation_ids=["b", "a"])
+        self.store.rollups_path.write_text(json.dumps(first) + "\n", encoding="utf-8")
+        self.store.migrate_legacy(dry_run=False)
+        with self.store.rollups_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(dict(first, reservation_ids=["a", "b"])) + "\n")
+            fh.write(json.dumps(self._rollup_at(1)) + "\n")
+        self.assertEqual(len(list(self.store.iter_rollups("minute"))), 2)
 
     def test_newer_store_format_refuses_writes(self):
         usage_dir = self.data_dir / "usage"
