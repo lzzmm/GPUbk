@@ -30,6 +30,41 @@ class GpuSnapshotTests(unittest.TestCase):
         gpu._NVML_RETRY_AT = 0.0
         gpu._IDENTITY_CACHE.clear()
 
+    def test_unavailable_process_sm_does_not_reuse_stale_readings_or_drop_valid_zero(self):
+        sampler = object.__new__(gpu._NvmlSampler)
+        sampler.last_process_sample = {}
+        samples = [
+            SimpleNamespace(pid=1, timeStamp=10, smUtil=50),
+            SimpleNamespace(pid=1, timeStamp=11, smUtil=2**32 - 1),
+            SimpleNamespace(pid=2, timeStamp=11, smUtil=0),
+            SimpleNamespace(pid=3, timeStamp=12, smUtil=None),
+            SimpleNamespace(pid=4, timeStamp=12, smUtil=False),
+        ]
+        sampler.nvml = SimpleNamespace(nvmlDeviceGetProcessUtilization=Mock(return_value=samples))
+        self.assertEqual(sampler._process_utilization(0, None), ({2: 0}, True))
+        self.assertEqual(sampler.last_process_sample[0], 12)
+
+    def test_nvml_empty_period_preserves_capability_but_does_not_create_sm_samples(self):
+        class NoSamples(Exception):
+            pass
+
+        sampler = object.__new__(gpu._NvmlSampler)
+        sampler.last_process_sample = {0: 10}
+        query = Mock(side_effect=[
+            NoSamples(),
+            [SimpleNamespace(pid=7, timeStamp=11, smUtil=0)],
+            RuntimeError("unsupported"),
+        ])
+        sampler.nvml = SimpleNamespace(
+            NVMLError_NotFound=NoSamples,
+            nvmlDeviceGetProcessUtilization=query,
+        )
+        self.assertEqual(sampler._process_utilization(0, None), ({}, True))
+        self.assertEqual(sampler.last_process_sample[0], 10)
+        self.assertEqual(sampler._process_utilization(0, None), ({7: 0}, True))
+        self.assertEqual(sampler._process_utilization(0, None), ({}, False))
+        self.assertEqual(sampler.last_process_sample[0], 11)
+
     def tearDown(self):
         current = gpu._NVML_SAMPLER
         if current is not None and current is not self._nvml_state[0]:

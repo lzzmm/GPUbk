@@ -1,0 +1,6 @@
+{
+  "gpus": [
+    {"index": 0, "memory_total_mb": 24576, "utilization_percent": 0},
+    {"index": 1, "memory_total_mb": 24576, "utilization_percent": 0}
+  ]
+}

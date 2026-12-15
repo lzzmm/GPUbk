@@ -7,6 +7,8 @@ from pathlib import Path
 from unittest import mock
 
 from bk.cluster_history import (
+    _slice_samples,
+    _users_from_samples,
     _query_sample_batches,
     _remove_temporary_generation,
     export_cluster_history,
@@ -191,6 +193,7 @@ class ClusterHistoryTests(unittest.TestCase):
     def test_export_cleans_a_safe_stale_temporary_generation(self):
         namespace = self.archive / self.node["id"]
         namespace.mkdir(mode=0o755)
+        namespace.chmod(0o755)  # Match the production export even under umask 077.
         stale = namespace / (
             ".tmp-20300101T000000Z-20300102T000000Z-10m-" + "b" * 32
         )
@@ -216,6 +219,7 @@ class ClusterHistoryTests(unittest.TestCase):
     def test_export_rejects_an_unrecognized_temporary_entry(self):
         namespace = self.archive / self.node["id"]
         namespace.mkdir(mode=0o755)
+        namespace.chmod(0o755)  # Match the production export even under umask 077.
         (namespace / ".tmp-unrecognized").mkdir(mode=0o700)
 
         with self.identity(), self.assertRaisesRegex(
@@ -234,6 +238,7 @@ class ClusterHistoryTests(unittest.TestCase):
     def test_stale_history_cleanup_never_follows_a_temporary_symlink(self):
         namespace = self.archive / self.node["id"]
         namespace.mkdir(mode=0o755)
+        namespace.chmod(0o755)  # Match the production export even under umask 077.
         outside = self.root / "outside"
         outside.mkdir()
         marker = outside / "keep"
@@ -267,6 +272,19 @@ class ClusterHistoryTests(unittest.TestCase):
             side_effect=BookingError("cannot inspect incomplete export"),
         ):
             self.assertFalse(_remove_temporary_generation(temporary))
+
+    def test_daily_coverage_uses_just_the_archived_chunk(self):
+        row = self.record(1)
+        self.store.append_rollups([
+            row, dict(row, window_start=self.end.isoformat(),
+                      window_end=(self.end + timedelta(minutes=1)).isoformat())
+        ])
+        data = self.api.samples(start=self.start, end=self.end + timedelta(days=1), resolution="5m")
+        self.assertEqual(data["coverage"]["record_count"], 2)
+        chunk = _slice_samples(data, self.start, self.end, data["records"][:1])
+        self.assertEqual(chunk["coverage"]["record_count"], 1)
+        self.assertEqual(chunk["coverage"]["last_sample_at"], "2030-01-01T00:05:00Z")
+        self.assertEqual(_users_from_samples(chunk)["coverage"], chunk["coverage"])
 
     def test_public_queries_are_month_batched_and_split_only_when_bounded(self):
         calls = []

@@ -93,6 +93,10 @@ jobs:
               names = set(archive.namelist())
           required = {
               "bk/tutorial.py",
+              "bk/occupancy_alerts.py",
+              "bk/data/gpu-alerts/Dockerfile",
+              "bk/data/gpu-alerts/compose.yaml",
+              "bk/data/gpu-alerts/dockerignore",
               "bk/admin_command.py",
               "bk/admin_cluster.py",
               "bk/cluster.py",
@@ -117,6 +121,9 @@ jobs:
           BK_DATA_DIR=/tmp/bk-wheel-data BK_GPU_COUNT=2 XDG_STATE_HOME=/tmp/bk-wheel-state /tmp/bk-wheel-smoke/bin/bk tutorial > /tmp/bk-tutorial.txt
           grep -- "GPUBK tutorial 1/" /tmp/bk-tutorial.txt
           /tmp/bk-wheel-smoke/bin/bk usage demo --help | grep -- "--seconds"
+          /tmp/bk-wheel-smoke/bin/bk-alerts export --output /tmp/bk-alerts-smoke
+          python -I -B /tmp/bk-alerts-smoke/gpu_occupancy_alerts.py demo | grep -F "4 个进程"
+          test -f /tmp/bk-alerts-smoke/.dockerignore
           test ! -e /tmp/bk-wheel-data/ledger.json
           BK_DATA_DIR=/tmp/bk-wheel-data BK_GPU_COUNT=2 /tmp/bk-wheel-smoke/bin/bk agent context --compact > /tmp/bk-context.json
           BK_DATA_DIR=/tmp/bk-wheel-data BK_GPU_COUNT=2 /tmp/bk-wheel-smoke/bin/bk usage capabilities --json > /tmp/bk-usage-capabilities.json

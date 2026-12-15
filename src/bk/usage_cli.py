@@ -58,7 +58,9 @@ def run_usage_cli(argv: List[str], config: Config) -> int:
     parser = argparse.ArgumentParser(prog=f"bk usage {action}")
     parser.add_argument("-s", "--since", default="24h", help="lookback such as 2h, 30d, or 1d12h")
     parser.add_argument("-f", "--from", dest="start", help="start time, ISO/local date, or -2h")
-    parser.add_argument("-u", "--until", help="end time, default now")
+    parser.add_argument(
+        "-u", "--until", help="end time, default now (exclusive for samples and summaries, inclusive for events)"
+    )
     parser.add_argument("-r", "--resolution", default="auto", choices=["auto", "1m", "5m", "10m", "1h", "1d"])
     parser.add_argument("--user", help="numeric UID or 'me'")
     parser.add_argument("--all", action="store_true", help="include all visible UIDs")
@@ -100,6 +102,7 @@ def run_usage_cli(argv: List[str], config: Config) -> int:
             end=end,
             resolution=args.resolution,
             uid=uid,
+            gpu=args.gpu,
             limit=args.limit,
         )
 
@@ -111,7 +114,7 @@ def run_usage_cli(argv: List[str], config: Config) -> int:
     else:
         _print_payload(payload, personal=action == "me")
         if action == "me" and not args.no_chart:
-            _print_usage_trends(api, uid if uid is not None else os.getuid(), end)
+            _print_usage_trends(api, uid if uid is not None else os.getuid(), end, gpu=args.gpu)
     return 0
 
 
@@ -231,6 +234,24 @@ def _print_payload(payload: dict, *, personal: bool = False) -> None:
         _print_samples(payload)
     else:
         print(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True))
+    _print_query_notices(payload)
+
+
+def _print_query_notices(payload: dict) -> None:
+    colors = color_enabled(sys.stdout)
+    if payload.get("truncated") is True:
+        print(
+            style(
+                "warning: result limit reached; narrow the time range or increase --limit",
+                "warning",
+                enabled=colors,
+            )
+        )
+    warnings = payload.get("warnings", [])
+    if not isinstance(warnings, list):
+        return
+    for warning in dict.fromkeys(str(item) for item in warnings if item):
+        print(style(f"warning: {warning}", "warning", enabled=colors))
 
 
 def _print_collector_summary(collector: object) -> None:
@@ -239,7 +260,24 @@ def _print_collector_summary(collector: object) -> None:
     state = str(collector.get("state", "unknown"))
     if state in {"running", "degraded", "stale"}:
         age = collector.get("age_seconds")
-        detail = f" age={age:g}s" if isinstance(age, (int, float)) else ""
+        detail_parts = []
+        started_at = collector.get("started_at")
+        if started_at:
+            try:
+                uptime = max(
+                    0,
+                    int((utc_now() - parse_iso(str(started_at))).total_seconds()),
+                )
+                detail_parts.append(f"up {format_usage_duration(uptime)}")
+            except ValueError:
+                pass
+        if isinstance(age, (int, float)):
+            detail_parts.append(f"sampled {age:g}s ago")
+        rollup = collector.get("rollup_seconds")
+        if isinstance(rollup, (int, float)) and rollup > 0:
+            detail_parts.append(
+                f"latest history may lag up to {format_usage_duration(int(rollup))}"
+            )
         if state == "degraded":
             gaps = []
             for label, key in (
@@ -252,7 +290,8 @@ def _print_collector_summary(collector: object) -> None:
                 if isinstance(values, list) and values:
                     gaps.append(f"{label}:{','.join(str(item) for item in values)}")
             if gaps:
-                detail += " gaps=" + ";".join(gaps)
+                detail_parts.append("gaps=" + ";".join(gaps))
+        detail = " | " + " | ".join(detail_parts) if detail_parts else ""
     elif state == "stopped" and collector.get("stopped_at"):
         try:
             detail = f" at={parse_iso(str(collector['stopped_at'])).astimezone():%m-%d %H:%M:%S}"
@@ -269,7 +308,14 @@ def _print_collector_summary(collector: object) -> None:
         detail = f" ({collector.get('error')})" if collector.get("error") else ""
     colors = color_enabled(sys.stdout)
     role = "success" if state == "running" else "warning" if state in {"degraded", "stale"} else "muted"
-    print(style(f"collector: {state}{detail}", role, enabled=colors))
+    label = "healthy" if state == "running" else state
+    print(style(f"monitor: {label}{detail}", role, enabled=colors))
+
+
+def _sm_counts(item: dict) -> str:
+    if item.get("sm_sample_count") is None or not item.get("sample_count"):
+        return "-"
+    return f"{item['sm_sample_count']}/{item['sample_count']}"
 
 
 def _print_users(payload: dict, *, personal: bool = False) -> None:
@@ -277,20 +323,31 @@ def _print_users(payload: dict, *, personal: bool = False) -> None:
     try:
         start = parse_iso(str(query["start_at"])).astimezone()
         end = parse_iso(str(query["end_at"])).astimezone()
-        print(
-            f"history: {start:%Y-%m-%d %H:%M} -> {end:%Y-%m-%d %H:%M} "
-            "(sampled past only; future reservations excluded)"
-        )
+        print(f"requested: {start:%Y-%m-%d %H:%M} -> {end:%Y-%m-%d %H:%M}")
     except (KeyError, TypeError, ValueError):
-        print("history: sampled past only; future reservations excluded")
+        print("requested: sampled history ending now")
+    coverage = payload.get("coverage", {})
+    if isinstance(coverage, dict) and coverage.get("first_sample_at") and coverage.get("last_sample_at"):
+        try:
+            first = parse_iso(str(coverage["first_sample_at"])).astimezone()
+            last = parse_iso(str(coverage["last_sample_at"])).astimezone()
+            count = int(coverage.get("record_count", 0))
+            print(
+                f"recorded:  {first:%Y-%m-%d %H:%M} -> {last:%Y-%m-%d %H:%M} "
+                f"({count} stored sample{'s' if count != 1 else ''}; gaps are not treated as zero)"
+            )
+        except (TypeError, ValueError):
+            pass
+    print("scope: sampled past only; future reservations excluded")
     users = payload.get("users", [])
     if not users:
-        print("no user usage records in this interval")
+        _print_empty_user_usage(payload)
         return
     if personal and len(users) == 1:
         _print_personal_dashboard(users[0])
         return
-    print(f"{'UID':>7} {'User':<16} {'Active':>9} {'Reserved':>9} {'Idle':>9} {'Viol':>8} {'PeakMem':>9} {'AvgSM':>7} Workloads")
+    print(f"{'UID':>7} {'User':<16} {'Active':>9} {'Reserved':>9} {'Idle':>9} {'Viol':>8} "
+          f"{'PeakMem':>9} {'AvgSM':>7} {'SM valid':>11} Workloads")
     for item in users:
         workloads = ",".join(str(workload.get("label", "?")) for workload in item.get("workloads", [])[:3]) or "-"
         avg_sm = "-" if item.get("avg_sm_percent") is None else f"{item['avg_sm_percent']:.1f}%"
@@ -300,8 +357,55 @@ def _print_users(payload: dict, *, personal: bool = False) -> None:
             f"{format_usage_duration(int(item['reserved_gpu_seconds'])):>9} "
             f"{format_usage_duration(int(item['idle_reserved_gpu_seconds'])):>9} "
             f"{format_usage_duration(int(item['violation_gpu_seconds'])):>8} "
-            f"{format_usage_memory(int(item['max_gpu_memory_mb'])):>9} {avg_sm:>7} {workloads}"
+            f"{format_usage_memory(int(item['max_gpu_memory_mb'])):>9} {avg_sm:>7} "
+            f"{_sm_counts(item):>11} {workloads}"
         )
+
+
+def _print_empty_user_usage(payload: dict) -> None:
+    collector = payload.get("collector", {})
+    state = str(collector.get("state", "unknown")) if isinstance(collector, dict) else "unknown"
+    colors = color_enabled(sys.stdout)
+    coverage = payload.get("coverage", {})
+    if isinstance(coverage, dict) and coverage.get("matching_process_event"):
+        print(style("Your GPU process was observed, but no usage summary is finalized yet.", "warning", enabled=colors))
+        print("Wait one summary interval; if it remains empty, run `bk doctor --require-monitor`.")
+        return
+    if isinstance(coverage, dict) and coverage.get("store_has_samples"):
+        requested = payload.get("query", {}).get("uid")
+        if requested is not None and requested != os.getuid():
+            print(f"No usable samples match the selected UID {requested}. Historical use remains unknown.")
+            return
+        print(style("Usage samples exist, but none match your current numeric UID.", "warning", enabled=colors))
+        print(
+            f"Current UID: {os.getuid()}. Activity may be sparse. If you expected a record, "
+            "check UID or container attribution."
+        )
+        return
+    if state in {"running", "degraded"} and isinstance(collector, dict):
+        rollup = max(1, int(collector.get("rollup_seconds", 60)))
+        started_at = collector.get("started_at")
+        if started_at:
+            try:
+                uptime = max(0, int((utc_now() - parse_iso(str(started_at))).total_seconds()))
+            except ValueError:
+                uptime = rollup
+            if uptime < rollup:
+                remaining = max(1, rollup - uptime)
+                print(style("No finalized usage yet.", "warning", enabled=colors))
+                print(
+                    f"The monitor started {format_usage_duration(uptime)} ago; its first "
+                    f"summary should appear in about {format_usage_duration(remaining)}."
+                )
+                return
+        print(style("No recorded GPU use for this user in the requested interval.", "muted", enabled=colors))
+        print(
+            "A record appears after an active reservation or an attributable GPU process "
+            f"is sampled and the {format_usage_duration(rollup)} summary closes."
+        )
+        return
+    print(style("No matching records were found. Historical use remains unknown.", "warning", enabled=colors))
+    print("Run `bk doctor --require-monitor` or ask the GPUBK administrator to check the monitor service.")
 
 
 def _print_personal_dashboard(item: dict) -> None:
@@ -335,6 +439,7 @@ def _print_personal_dashboard(item: dict) -> None:
         f"  PEAK VRAM {peak:<8} AVG SM {avg_text:<7} VIOLATION "
         + style(violation_text, violation_role, enabled=colors)
     )
+    print(f"  SM VALID {_sm_counts(item)} stored samples")
     verified = max(0, int(item.get("verified_gpu_seconds", 0)))
     inferred = max(0, int(item.get("inferred_gpu_seconds", 0)))
     ambiguous = max(0, int(item.get("ambiguous_gpu_seconds", 0)))
@@ -352,13 +457,14 @@ def _print_personal_dashboard(item: dict) -> None:
     print(f"  WORKLOADS {workloads or '-'}")
 
 
-def _print_usage_trends(api: UsageQueryService, uid: int, end: datetime) -> None:
+def _print_usage_trends(api: UsageQueryService, uid: int, end: datetime, *, gpu: Optional[int] = None) -> None:
     start = end - timedelta(days=28)
     payload = api.samples(
         start=start,
         end=end,
         resolution="1d",
         uid=uid,
+        gpu=gpu,
         limit=1000,
     )
     daily_rows, weekly_rows = build_activity_trends(payload.get("records", []), end)
@@ -368,6 +474,7 @@ def _print_usage_trends(api: UsageQueryService, uid: int, end: datetime) -> None
     _print_trend_rows(daily_rows, label_format=lambda day: day.strftime("%a %m-%d"))
     print(style("Last 4 weeks", "accent", enabled=colors))
     _print_trend_rows(weekly_rows, label_format=lambda day: day.strftime("%m-%d"))
+    _print_query_notices(payload)
 
 
 def _print_trend_rows(rows, *, label_format) -> None:
@@ -422,10 +529,10 @@ def _print_samples(payload: dict) -> None:
     if wide:
         print(
             f"{'Start':<14} {'Res':>4} {'GPU':>3} {'UID':>7} {'User':<12} "
-            f"{'State':<11} {'Active':>7} {'AvgSM':>6} {'PeakMem':>8} Workload"
+            f"{'State':<11} {'Active':>7} {'AvgSM':>6} {'SM valid':>11} {'PeakMem':>8} Workload"
         )
     else:
-        print(f"{'Start':<14} {'GPU':>3} {'User':<10} {'State':<10} {'Active':>7} {'SM':>4} {'Mem':>7} Workload")
+        print(f"{'Start':<14} {'GPU':>3} {'User':<10} {'State':<10} {'Active':>7} {'SM':>4} {'SM valid':>11} {'Mem':>7} Workload")
     for record in records:
         workloads = record.get("workloads", [])
         workload = ",".join(str(item.get("label", "?")) for item in workloads[:2]) or "-"
@@ -439,14 +546,14 @@ def _print_samples(payload: dict) -> None:
                 f"{start:<14} {resolution:>4} {str(record.get('gpu', '-')):>3} "
                 f"{str(record.get('uid', '-')):>7} {_clip_text(str(record.get('username', '?')), 12):<12} "
                 f"{_clip_text(str(record.get('status', '?')), 11):<11} "
-                f"{active:>7} {avg_sm:>6} {memory:>8} {workload}"
+                f"{active:>7} {avg_sm:>6} {_sm_counts(record):>11} {memory:>8} {workload}"
             )
         else:
             print(
                 f"{start:<14} {str(record.get('gpu', '-')):>3} "
                 f"{_clip_text(str(record.get('username', '?')), 10):<10} "
                 f"{_clip_text(str(record.get('status', '?')), 10):<10} "
-                f"{active:>7} {avg_sm:>4} {memory:>7} {workload}"
+                f"{active:>7} {avg_sm:>4} {_sm_counts(record):>11} {memory:>7} {workload}"
             )
 
 

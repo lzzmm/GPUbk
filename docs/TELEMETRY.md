@@ -39,6 +39,15 @@ Collectors may also implement `bk.telemetry.CollectorStatusSink`. The reference
 store writes a versioned `gpubk.collector.v1` health document by atomic replace.
 Every `UsageQueryService` response includes its classified `collector` view, so
 clients never need to read the status file directly.
+Sample and user-summary responses also include an additive `coverage` object.
+`first_sample_at` and `last_sample_at` describe the span containing returned
+records, clipped to the requested range. `record_count` counts contributing
+output rows at the requested resolution. `continuous` is always false. Empty
+or sparse activity leaves usage unknown and cannot diagnose collector failure.
+For an empty, complete UID-filtered summary, `store_has_samples` reports whether
+any eligible rows existed at the requested or finer resolutions on the selected
+GPU, without identifying other owners. `matching_process_event` checks the same
+UID, GPU and half-open interval. Neither flag proves an attribution problem.
 For group-writable deployments, the bundled writer additionally requires a
 root-owned explicit configuration and matching numeric `monitor_uid`.
 Applied `bk u maintain --yes` and `bk u migrate --yes` operations require that
@@ -107,6 +116,66 @@ MCP process UID and cannot request another UID.
 There is deliberately no unauthenticated HTTP listener. A dashboard can call the
 Python API locally, consume the JSON CLI, or place its own authenticated service
 in front of `UsageQueryService`.
+
+### Time windows and backfill
+
+`users`, `samples`, and the personal summary use `[start, end)`. The same
+rule applies to `--from` and `--until` with offsets normalized to UTC.
+A rollup beginning at the cutoff belongs to the next query. Process events
+retain the inclusive cutoff so a just-emitted event remains visible.
+
+Queries prefer stored buckets over the whole interval. They fill uncovered
+buckets from successively finer tiers before aggregating to the requested
+resolution. A bucket is scoped to UTC start, node, GPU, UID and status.
+At a single tier, independent reservation fragments all contribute. Retries
+use the node and record ID, with the writer's deterministic reservation-aware
+ID for legacy rows. Backfill keeps differing extension payloads separate.
+
+For a partially populated bucket, GPUBK can replace the whole subtotal with
+finer data when the finer rows cover more observed seconds, retain every
+reservation ID and have at least as much active time, total samples and valid
+SM samples. Otherwise the stored subtotal wins. Older aggregates lack a
+complete list of source IDs, so overlaps that cannot be resolved this way may
+still hide late entries. No query adds a subtotal to its own inputs.
+
+For an edge inside a coarse bucket, GPUBK uses finer records where available.
+At the original recording cadence (normally one minute), it counts the whole
+record in the interval containing its start, without prorating seconds.
+A backfilled bucket extending beyond the request is marked `partial`. An
+edge that requires expired detail stays unknown. Check `warnings` and `truncated` before using
+totals. Narrow the query if it reaches the 200,000 candidate-record or
+2,000,000 scanned-row limit. The caller's `limit` separately caps output
+sample rows or user summaries.
+
+### Reading SM coverage
+
+`sample_count` counts stored observations, including reserved idle periods.
+`active_sample_count` counts observations with processes. Each observation
+contributes at most one SM value. The monitor adds per-process SM readings for
+a user on a GPU only when all of them are available. A measured zero and a
+known empty process list contribute zero. An unavailable list, absent readings
+or a partially measured set contribute no SM value. Device utilization is never
+allocated to individual users.
+
+`sm_sample_count` is the weight for `avg_sm_percent`. `sm_coverage` is
+`sm_sample_count / sample_count`, or `null` with no denominator. For example,
+`[0, null, 60]` yields 30% and 2/3 valid samples. All missing readings yield
+a null mean. The CLI shows counts as `SM valid`. New rollups also count
+`sm_no_process_sample_count`, `sm_partial_sample_count` and
+`process_unknown_sample_count`. These breakdowns remain unknown when older
+rows contribute. Old recorded means cannot be retrospectively corrected.
+For mixed-version cluster replies lacking counts, the displayed mean uses
+sampled seconds only from members reporting a mean. Coverage remains unknown.
+
+NVML can report a supported process utilization query with no fresh entries
+(`NVML_ERROR_NOT_FOUND`). Such an interval does not mark the capability as
+unsupported and supplies no value for a running process. It is distinct from
+an explicit 0% sample. See the [NVML process utilization reference](https://docs.nvidia.com/deploy/nvml-api/latest/api/group__nvmlDeviceQueries.html).
+
+GPU seconds estimate sample count times the sampling interval for each GPU.
+Tasks shorter than a sample can be missed. Start and stop times can fall
+between observations, and telemetry gaps can reduce the total. Time-span
+coverage and the SM fraction answer different questions.
 
 ## Workload Model
 
@@ -177,8 +246,12 @@ record counts, and SHA-256 digests. `bk c history` reads those payloads without 
 them into this store. The archive is therefore a portable read model, not another
 collector, broker, or telemetry writer. See [CLUSTER.md](CLUSTER.md) for permissions and commands.
 
-Chronological queries stream open partitions and stop as soon as their record
-limit is satisfied. A closed gzip partition is scanned against its SHA-256 and
+New rollup partitions use additive schema 1.1 metadata. A full-day query may
+skip a sealed finer partition when its SHA-256 or shared source matches the
+`rollup_origin` of a completely read aggregate. Older partitions, partial
+days and days with open overlays still receive row-level checks. Queries never rewrite
+history. Scanned-row limits apply to decoded objects. A closed gzip partition
+that is read is first checked against its SHA-256 and
 record-count metadata, then rewound and parsed through the same open file
 descriptor, so an atomic path replacement cannot swap in unverified data between
 those steps. Reverse-order views may still buffer one daily partition.

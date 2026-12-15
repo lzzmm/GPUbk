@@ -2,6 +2,23 @@
 
 All notable changes are documented here. The project follows Semantic Versioning once a public release is published.
 
+## 0.2.9 - 2026-12-16
+
+- Fill missing usage buckets across the requested range, keep independent
+  reservation fragments, and deduplicate retries across legacy and v1 files.
+- Use an exclusive cutoff for usage samples and summaries. Keep the inclusive
+  process-event cutoff. Report incomplete results and per-day archive coverage.
+- Show valid SM sample counts and weight averages by available readings.
+  Preserve unknowns for missing or partially measured process groups.
+- Explain collector freshness and account attribution in usage queries. Surface
+  unreserved GPU use in the affected user's login notice.
+- Add an optional read-only occupancy observer with a NAS Docker template,
+  local logging, authenticated SMTP and private ntfy notifications.
+- Wait for a verified broker `ping` after blackout policy restarts before publishing a
+  matching maintenance announcement, eliminating the service-start socket race.
+- Show multiple simultaneous warning and critical announcements in separate bounded TUI
+  banner rows so a higher-priority notice cannot hide another active notice.
+
 ## 0.2.8 - 2026-07-21
 
 - Accept safe multiline administrator announcements while continuing to reject NUL,
