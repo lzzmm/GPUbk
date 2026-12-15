@@ -485,6 +485,9 @@ class UsageMonitor:
                     "_process_total": 0,
                     "max_process_count": 0,
                     "_active_samples": 0,
+                    "sm_partial_sample_count": 0,
+                    "sm_no_process_sample_count": 0,
+                    "process_unknown_sample_count": 0,
                     "_sm_total": 0.0,
                     "_sm_samples": 0,
                     "max_sm_percent": None,
@@ -503,6 +506,12 @@ class UsageMonitor:
             aggregate["max_process_count"] = max(aggregate["max_process_count"], group["process_count"])
             if group["process_count"]:
                 aggregate["_active_samples"] += 1
+            if group["process_unknown"]:
+                aggregate["process_unknown_sample_count"] += 1
+            elif not group["process_count"]:
+                aggregate["sm_no_process_sample_count"] += 1
+            elif group["sm_partial"]:
+                aggregate["sm_partial_sample_count"] += 1
             if group["sm_percent"] is not None:
                 aggregate["_sm_total"] += group["sm_percent"]
                 aggregate["_sm_samples"] += 1
@@ -981,9 +990,14 @@ def _usage_groups(
     for group in groups.values():
         processes = group.pop("processes")
         workload_set = group.pop("workload_ids")
-        sm_values = [item.sm_utilization_percent for item in processes if item.sm_utilization_percent is not None]
-        sm_percent = 0 if not processes else (sum(sm_values) if sm_values else None)
         device = device_by_gpu.get(group["gpu"])
+        known = device is not None and device.source != "none" and has_process_telemetry(device)
+        sm_values = [p.sm_utilization_percent for p in processes if p.sm_utilization_percent is not None]
+        # A known empty list contributes a reserved-idle zero. A partial
+        # process sum is only a lower bound and cannot enter the mean.
+        sm_percent = sum(sm_values) if known and len(sm_values) == len(processes) else None
+        group["sm_partial"] = known and 0 < len(sm_values) < len(processes)
+        group["process_unknown"] = not known
         group["reservation_ids"] = sorted(group["reservation_ids"])
         group["process_count"] = len(processes)
         group["sm_percent"] = sm_percent
@@ -1041,6 +1055,9 @@ def _finalize_rollup(aggregate: dict, flushed_at: datetime, partial: bool) -> di
         ),
         "avg_process_count": round(aggregate["_process_total"] / samples, 3),
         "max_process_count": aggregate["max_process_count"],
+        "sm_partial_sample_count": aggregate["sm_partial_sample_count"],
+        "sm_no_process_sample_count": aggregate["sm_no_process_sample_count"],
+        "process_unknown_sample_count": aggregate["process_unknown_sample_count"],
         "sm_sample_count": sm_samples,
         "avg_sm_percent": round(aggregate["_sm_total"] / sm_samples, 3) if sm_samples else None,
         "max_sm_percent": aggregate["max_sm_percent"],

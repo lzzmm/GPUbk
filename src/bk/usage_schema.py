@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from datetime import datetime, timezone
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, Iterable, List, Optional
 
 from .node_identity import record_node_id
 from .timeparse import parse_iso, to_iso
@@ -13,6 +14,7 @@ from .workload import WorkloadDescriptor
 STORE_FORMAT = "gpubk.usage"
 STORE_FORMAT_MAJOR = 1
 STORE_FORMAT_MINOR = 0
+ROLLUP_SCHEMA_MINOR = 1
 EVENT_SCHEMA_VERSION = 1
 ROLLUP_SCHEMA_VERSION = 1
 WORKLOAD_SCHEMA_VERSION = 1
@@ -119,6 +121,13 @@ SOURCE_CODES = {
 }
 
 EVENT_STORAGE_FIELDS = frozenset({"v", "e", "t", "id", "k", "g", "p", "u", "n", "w", "pk", "s", "o", "r", "x"})
+# Optional counters introduced with rollup schema 1.1. Older rows cannot distinguish
+# a partially measured process group from a complete numeric reading.
+SM_DETAIL_FIELDS = {
+    "sm_partial_sample_count": "sp",
+    "sm_no_process_sample_count": "sn",
+    "process_unknown_sample_count": "pu",
+}
 ROLLUP_STORAGE_FIELDS = frozenset(
     {
         "v",
@@ -137,6 +146,7 @@ ROLLUP_STORAGE_FIELDS = frozenset(
         "ao",
         "pa",
         "px",
+        *SM_DETAIL_FIELDS.values(),
         "sc",
         "sa",
         "sx",
@@ -225,10 +235,11 @@ def encode_rollup(record: dict) -> dict:
     start = parse_iso(str(record["window_start"]))
     end = parse_iso(str(record["window_end"]))
     workload_seconds = record.get("workload_observed_seconds", {})
+    sm_count, sm_mean = sm_observations(record)
     return _drop_none(
         {
             "v": ROLLUP_SCHEMA_VERSION,
-            "id": str(record.get("record_id") or _rollup_id(record)),
+            "id": str(record.get("record_id") or rollup_id(record)),
             "t": int(start.timestamp()),
             "d": max(1, int((end - start).total_seconds())),
             "g": int(record["gpu"]),
@@ -243,8 +254,9 @@ def encode_rollup(record: dict) -> dict:
             "ao": max(0.0, float(record.get("active_observed_seconds", 0))),
             "pa": _optional_float(record.get("avg_process_count")),
             "px": _optional_int(record.get("max_process_count")),
-            "sc": max(0, int(record.get("sm_sample_count", 0))),
-            "sa": _optional_float(record.get("avg_sm_percent")),
+            **{code: _optional_int(record.get(field)) for field, code in SM_DETAIL_FIELDS.items()},
+            "sc": sm_count,
+            "sa": sm_mean,
             "sx": _optional_float(record.get("max_sm_percent")),
             "ma": _optional_float(record.get("avg_gpu_memory_mb")),
             "mx": _optional_int(record.get("max_gpu_memory_mb")),
@@ -277,7 +289,7 @@ def decode_rollup(record: dict, username_for_uid: Optional[Callable[[Optional[in
     uid = _optional_int(record.get("u"))
     result = {
         "schema_version": "gpubk.usage.rollup.v1",
-        "record_id": str(record.get("id", "")),
+        "record_id": str(record.get("id") or ""),
         "window_start": to_iso(start),
         "window_end": to_iso(datetime.fromtimestamp(int(start.timestamp()) + duration, timezone.utc)),
         "resolution_seconds": duration,
@@ -295,6 +307,7 @@ def decode_rollup(record: dict, username_for_uid: Optional[Callable[[Optional[in
         "active_observed_seconds": max(0.0, float(record.get("ao", 0))),
         "avg_process_count": _optional_float(record.get("pa")),
         "max_process_count": _optional_int(record.get("px")),
+        **{field: max(0, int(record[code])) for field, code in SM_DETAIL_FIELDS.items() if code in record},
         "sm_sample_count": max(0, int(record.get("sc", 0))),
         "avg_sm_percent": _optional_float(record.get("sa")),
         "max_sm_percent": _optional_float(record.get("sx")),
@@ -346,24 +359,36 @@ def decode_workload(record: dict) -> dict:
     }
 
 
-def aggregate_rollups(records: Sequence[dict], resolution_seconds: int) -> List[dict]:
+def rollup_bucket_key(record: dict, seconds: int) -> tuple:
+    epoch = int(parse_iso(str(record["window_start"])).timestamp())
+    return (
+        epoch - epoch % seconds,
+        record_node_id(record),
+        int(record["gpu"]),
+        _optional_int(record.get("uid")),
+        str(record.get("status", "unknown")),
+    )
+
+
+def aggregate_rollups(
+    records: Iterable[dict], resolution_seconds: int, *, separate_extensions: bool = False
+) -> List[dict]:
     if resolution_seconds not in TIER_FOR_RESOLUTION:
         raise ValueError("unsupported rollup resolution")
-    groups: Dict[Tuple[int, str, int, Optional[int], str], dict] = {}
+    groups: Dict[tuple, dict] = {}
     for record in records:
-        start = parse_iso(str(record["window_start"]))
-        bucket = int(start.timestamp())
-        bucket -= bucket % resolution_seconds
-        key = (
-            bucket,
-            record_node_id(record),
-            int(record["gpu"]),
-            _optional_int(record.get("uid")),
-            str(record.get("status", "unknown")),
-        )
-        group = groups.setdefault(key, _new_aggregate(record, bucket, resolution_seconds))
-        _merge_rollup(group, record)
-    return [_finish_aggregate(groups[key]) for key in sorted(groups)]
+        key = rollup_bucket_key(record, resolution_seconds)
+        # Read-only backfill can emit multiple rows per bucket. Compaction
+        # remains strict because it cannot discard unregistered metadata.
+        if separate_extensions:
+            key += (json.dumps(record.get("extensions") or {}, sort_keys=True),)
+        if key not in groups:
+            groups[key] = _new_aggregate(record, key[0], resolution_seconds)
+        _merge_rollup(groups[key], record)
+    return [
+        _finish_aggregate(groups[key])
+        for key in sorted(groups, key=lambda k: (*k[:3], -1 if k[3] is None else k[3], *k[4:]))
+    ]
 
 
 def _new_aggregate(record: dict, bucket: int, resolution_seconds: int) -> dict:
@@ -398,6 +423,24 @@ def _new_aggregate(record: dict, bucket: int, resolution_seconds: int) -> dict:
     }
 
 
+def sm_observations(record: dict) -> tuple[int, Optional[float]]:
+    """Normalize legacy counters once for display, compaction and summaries."""
+    total = max(0, int(record.get("sample_count") or 0))
+    mean = _optional_float(record.get("avg_sm_percent"))
+    valid = min(total, max(0, int(record.get("sm_sample_count", total) or 0)))
+    if not valid or mean is None or not math.isfinite(mean) or mean < 0:
+        return 0, None
+    return valid, mean
+
+
+def add_sm_details(group: dict, record: dict) -> None:
+    """Leave a breakdown unknown if any input predates the counters."""
+    for field in SM_DETAIL_FIELDS:
+        current = group.get(field, 0)
+        value = record.get(field)
+        group[field] = None if current is None or value is None else current + max(0, int(value))
+
+
 def _merge_rollup(group: dict, record: dict) -> None:
     samples = max(0, int(record.get("sample_count", 0)))
     group["sample_count"] += samples
@@ -413,8 +456,8 @@ def _merge_rollup(group: dict, record: dict) -> None:
         group["_process_total"] += process_avg * samples
     group["max_process_count"] = max(group["max_process_count"], int(record.get("max_process_count") or 0))
 
-    sm_samples = max(0, int(record.get("sm_sample_count", samples if record.get("avg_sm_percent") is not None else 0)))
-    sm_avg = _optional_float(record.get("avg_sm_percent"))
+    add_sm_details(group, record)
+    sm_samples, sm_avg = sm_observations(record)
     if sm_avg is not None:
         group["_sm_total"] += sm_avg * sm_samples
         group["sm_sample_count"] += sm_samples
@@ -534,7 +577,8 @@ def _drop_none(value: dict) -> dict:
     return {key: item for key, item in value.items() if item is not None and item != {} and item != []}
 
 
-def _rollup_id(record: dict) -> str:
+def rollup_id(record: dict) -> str:
+    """Use the same fallback identity before and after explicit legacy migration."""
     identity = {
         "window_start": str(record.get("window_start", "")),
         "window_end": str(record.get("window_end", "")),

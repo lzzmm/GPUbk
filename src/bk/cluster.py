@@ -1599,6 +1599,10 @@ def _aggregate_cluster_usage(
                     "sampled_gpu_seconds": 0.0,
                     "max_gpu_memory_mb": 0,
                     "_sm_weighted": 0.0,
+                    "_sm_seconds": 0.0,
+                    "_sm_time_total": 0.0,
+                    "sm_sample_count": 0,
+                    "sample_count": 0,
                 },
             )
             group["nodes"].add(reply.node.name)
@@ -1624,22 +1628,43 @@ def _aggregate_cluster_usage(
             memory = _nonnegative_number(user.get("max_gpu_memory_mb"))
             group["max_gpu_memory_mb"] = max(group["max_gpu_memory_mb"], int(memory))
             average = user.get("avg_sm_percent")
-            if (
+            valid = user.get("sm_sample_count")
+            total = user.get("sample_count")
+            has_mean = (
                 isinstance(average, (int, float))
                 and not isinstance(average, bool)
                 and math.isfinite(float(average))
+            )
+            if has_mean:
+                seconds = _nonnegative_number(user.get("sampled_gpu_seconds"))
+                group["_sm_time_total"] += float(average) * seconds
+                group["_sm_seconds"] += seconds
+            if (
+                type(total) is not int or type(valid) is not int or not 0 <= valid <= total
+                or (valid > 0 and not has_mean)
             ):
-                group["_sm_weighted"] += float(average) * max(
-                    0.0, _nonnegative_number(user.get("sampled_gpu_seconds"))
-                )
+                # Older nodes report sampled time only. Never mix seconds
+                # and counts as weights within one principal.
+                group["sample_count"] = group["sm_sample_count"] = None
+            elif group["sample_count"] is not None:
+                group["sample_count"] += total
+                group["sm_sample_count"] += valid
+                if valid:
+                    group["_sm_weighted"] += float(average) * valid
     result = []
     for identity in sorted(groups):
         group = groups[identity]
         group.pop("_member_keys")
-        sampled = group["sampled_gpu_seconds"]
-        group["avg_sm_percent"] = (
-            round(group.pop("_sm_weighted") / sampled, 3) if sampled else None
-        )
+        weighted = group.pop("_sm_weighted")
+        seconds = group.pop("_sm_seconds")
+        time_total = group.pop("_sm_time_total")
+        valid = group["sm_sample_count"]
+        total = group["sample_count"]
+        group["sm_coverage"] = valid / total if total else None
+        if valid is None:
+            group["avg_sm_percent"] = round(time_total / seconds, 3) if seconds else None
+        else:
+            group["avg_sm_percent"] = round(weighted / valid, 3) if valid else None
         group["nodes"] = sorted(group["nodes"])
         for key in (
             "active_gpu_seconds",

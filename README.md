@@ -176,6 +176,7 @@ UID mapping, failure behavior, NFS history export, and scheduled jobs.
 - [Security model](SECURITY.md)
 - [Cluster deployment](docs/CLUSTER.md)
 - [Telemetry format](docs/TELEMETRY.md)
+- [Optional GPU occupancy alerts for a NAS](docs/GPU_OCCUPANCY_ALERTS.zh-CN.md) · `bk-alerts demo`
 - [Release process](docs/RELEASING.md)
 
 Licensed under [Apache-2.0](LICENSE).

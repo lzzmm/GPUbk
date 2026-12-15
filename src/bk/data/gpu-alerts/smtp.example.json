@@ -1,0 +1,8 @@
+{
+  "host": "smtp.example.invalid",
+  "port": 465,
+  "tls": "implicit",
+  "user": "sender@example.invalid",
+  "from": "sender@example.invalid",
+  "to": "admin@example.invalid"
+}

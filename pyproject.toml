@@ -45,6 +45,7 @@ all = ["nvidia-ml-py>=12", "mcp>=1.28.1,<2"]
 [project.scripts]
 bk = "bk.entrypoint:main"
 bk-mcp = "bk.mcp_server:main"
+bk-alerts = "bk.occupancy_alerts:cli"
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -57,6 +58,15 @@ version = { attr = "bk.__version__" }
 
 [tool.ruff]
 target-version = "py310"
+
+[tool.ruff.lint]
+# Keep the original Pyflakes and pycodestyle checks stable across Ruff releases.
+# Also catch late-bound closures, unsafe defaults and invalid control flow.
+select = [
+  "E4", "E7", "E9", "F", "PLE", "ASYNC", "LOG", "SLOT", "PGH004",
+  "B006", "B008", "B012", "B014", "B016", "B018", "B020", "B021", "B023",
+  "B025", "B026", "B030", "B031", "B033", "B034", "B039", "B911",
+]
 
 [tool.coverage.run]
 branch = true

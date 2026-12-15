@@ -10,7 +10,7 @@ import secrets
 import shutil
 import stat
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, time as datetime_time, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Dict, Iterable, Iterator, List, Optional, Protocol, Sequence, Tuple
@@ -36,6 +36,7 @@ from .storage import FileLock
 from .timeparse import parse_iso, to_iso, utc_now
 from .usage_schema import (
     EVENT_SCHEMA_VERSION,
+    ROLLUP_SCHEMA_MINOR,
     ROLLUP_SCHEMA_VERSION,
     STORE_FORMAT,
     STORE_FORMAT_MAJOR,
@@ -48,6 +49,7 @@ from .usage_schema import (
     encode_event,
     encode_rollup,
     encode_workload,
+    rollup_id,
     unknown_storage_fields,
 )
 from .workload import WorkloadDescriptor, describe_workload
@@ -102,6 +104,25 @@ class CollectorStatusSink(Protocol):
         now: Optional[datetime] = None,
         expected_gpu_count: Optional[int] = None,
     ) -> dict: ...
+
+
+@dataclass
+class RollupScan:
+    """One query's raw-row budget and verified compaction sources across tiers."""
+
+    remaining: int
+    truncated: bool = False
+    has_samples: bool = False
+    clipped: bool = False
+    compacted: set = field(default_factory=set)
+
+    def bounded(self, records: Iterable[dict]) -> Iterator[dict]:
+        for raw in records:
+            if not self.remaining:
+                self.truncated = True
+                return
+            self.remaining -= 1
+            yield raw
 
 
 @dataclass(frozen=True)
@@ -438,7 +459,9 @@ class UsageAuditStore:
             if remaining is not None and remaining <= 0:
                 return
 
-            def decoder(raw: dict) -> Optional[Tuple[tuple, dict]]:
+            def decoder(
+                raw: dict, *, path: Path = path, versioned: bool = versioned
+            ) -> Optional[Tuple[tuple, dict]]:
                 return self._event_candidate(
                     raw, path, start=start, end=end, uid=uid, gpu=gpu, versioned=versioned
                 )
@@ -466,6 +489,8 @@ class UsageAuditStore:
         gpu: Optional[int] = None,
         limit: Optional[int] = None,
         newest_first: bool = False,
+        skip: Optional[Callable[[dict], bool]] = None,
+        scan: Optional[RollupScan] = None,
     ) -> Iterator[dict]:
         if tier not in set(TIER_FOR_RESOLUTION.values()):
             raise ValueError(f"unknown usage tier: {tier}")
@@ -473,17 +498,41 @@ class UsageAuditStore:
         count = 0
         seen = set()
         sources = [(path, True) for path in self._partition_paths(tier, start, end, newest_first)]
-        if tier == "minute" and self._legacy_visible() and self.rollups_path.exists():
+        legacy = tier == "minute" and self._legacy_visible() and self.rollups_path.exists()
+        if legacy:
             sources.append((self.rollups_path, False))
+        open_days = {_partition_day(p) for p, versioned in sources if versioned and p.suffix != ".gz"}
         for path, versioned in sources:
             remaining = None if limit is None else limit - count
             if remaining is not None and remaining <= 0:
                 return
 
-            def decoder(raw: dict) -> Optional[Tuple[tuple, dict]]:
-                return self._rollup_candidate(
-                    raw, path, start=start, end=end, uid=uid, gpu=gpu, versioned=versioned
+            day = _partition_day(path) if versioned else None
+            origin = None
+            if (
+                scan is not None and day is not None and path.suffix == ".gz"
+                and not legacy and day not in open_days
+                and (tier != "minute" or scan.compacted)
+                and (start is None or start <= _day_start(day))
+                and (end is None or _day_end(day) <= end)
+            ):
+                metadata = self._partition_metadata(path)
+                origin = _rollup_origin(metadata)
+                digest = metadata.get("uncompressed_sha256")
+                if (day, f"{tier}:{digest}") in scan.compacted or (day, origin) in scan.compacted:
+                    continue
+            warnings_before = len(self.last_warnings)
+
+            def decoder(
+                raw: dict, *, path: Path = path, versioned: bool = versioned
+            ) -> Optional[Tuple[tuple, dict]]:
+                candidate = self._rollup_candidate(
+                    raw, path, start=start, end=end, uid=uid, gpu=gpu, versioned=versioned,
+                    scan=scan, minute=tier == "minute",
                 )
+                if candidate is not None and skip is not None and skip(candidate[1]):
+                    return None
+                return candidate
 
             for key, record in self._ordered_candidates(
                 path,
@@ -491,12 +540,18 @@ class UsageAuditStore:
                 max_records=remaining,
                 seen=seen,
                 decoder=decoder,
+                scan=scan,
             ):
                 seen.add(key)
                 yield record
                 count += 1
                 if limit is not None and count >= limit:
                     return
+            if scan is not None:
+                if scan.truncated:
+                    return
+                if origin and len(self.last_warnings) == warnings_before:
+                    scan.compacted.add((day, origin))
 
     def username_for_uid(self, uid: Optional[int]) -> str:
         if uid is None:
@@ -534,7 +589,7 @@ class UsageAuditStore:
                 if day >= today:
                     continue
                 try:
-                    records, compactable = self._records_for_day(source_tier, day)
+                    records, compactable, origin = self._records_for_day(source_tier, day)
                 except (OSError, ValueError) as exc:
                     report["blocked"].append(f"{source_tier}/{day}: {exc}")
                     unsafe_dates.add((source_tier, day))
@@ -557,7 +612,9 @@ class UsageAuditStore:
                         continue
                     report["generated"].append(f"{target_tier}/{day}:{len(generated)}")
                     if not dry_run:
-                        self._write_closed_partition(target_tier, day, [encode_rollup(item) for item in generated])
+                        self._write_closed_partition(
+                            target_tier, day, [encode_rollup(item) for item in generated], origin=origin
+                        )
 
         for tier in ("events", "minute", "five-minute", "ten-minute", "hourly", "daily"):
             for path in self._plain_partition_paths(tier):
@@ -1024,8 +1081,11 @@ class UsageAuditStore:
                 continue
             if start is not None and _day_end(day) <= start.astimezone(timezone.utc):
                 continue
-            if end is not None and _day_start(day) >= end.astimezone(timezone.utc):
-                continue
+            if end is not None:
+                # Process events include a freshly emitted event at the query cutoff.
+                first = _day_start(day)
+                if not _in_range(first, None, end, inclusive_end=tier == "events"):
+                    continue
             filtered.append(path)
         return sorted(filtered, reverse=newest_first)
 
@@ -1051,13 +1111,19 @@ class UsageAuditStore:
         path = self._partition_path(tier, day)
         return path.exists() or path.with_suffix(path.suffix + ".gz").exists()
 
-    def _records_for_day(self, tier: str, day: date) -> tuple[List[dict], bool]:
+    def _records_for_day(self, tier: str, day: date) -> tuple[List[dict], bool, Optional[str]]:
         paths = [path for path in self._all_partition_paths(tier) if _partition_day(path) == day]
         records = []
         seen = set()
         compactable = True
+        # Sealing writes these same canonical bytes. Only a single, complete
+        # source qualifies for the read optimization, never a partial overlay.
+        digest = hashlib.sha256() if len(paths) == 1 and paths[0].suffix != ".gz" else None
+        warnings_before = len(self.last_warnings)
         for path in paths:
             for raw in self._read_jsonl(path):
+                if digest is not None:
+                    digest.update(_partition_line(raw))
                 if unknown_storage_fields(raw, "rollups"):
                     compactable = False
                 if int(raw.get("v", ROLLUP_SCHEMA_VERSION)) != ROLLUP_SCHEMA_VERSION:
@@ -1068,9 +1134,15 @@ class UsageAuditStore:
                     continue
                 seen.add(key)
                 records.append(decode_rollup(raw, self.username_for_uid))
-        return records, compactable
+        origin = None
+        if len(paths) == 1 and len(self.last_warnings) == warnings_before:
+            checksum = digest.hexdigest() if digest else self._partition_metadata(paths[0])["uncompressed_sha256"]
+            origin = f"{tier}:{checksum}"
+        return records, compactable, origin
 
-    def _write_closed_partition(self, tier: str, day: date, records: Sequence[dict]) -> Path:
+    def _write_closed_partition(
+        self, tier: str, day: date, records: Sequence[dict], *, origin: Optional[str] = None
+    ) -> Path:
         plain = self._partition_path(tier, day)
         target = plain.with_suffix(plain.suffix + ".gz")
         self._ensure_usage_directory(target.parent)
@@ -1102,7 +1174,7 @@ class UsageAuditStore:
             fd = -1
             with raw, gzip.GzipFile(fileobj=raw, mode="wb", filename="", mtime=0) as compressed:
                 for record in records:
-                    line = (json.dumps(record, ensure_ascii=False, separators=(",", ":"), sort_keys=True) + "\n").encode("utf-8")
+                    line = _partition_line(record)
                     if len(line) > MAX_USAGE_LINE_BYTES:
                         raise ValueError("usage record exceeds the 1 MiB limit")
                     uncompressed_bytes += len(line)
@@ -1120,10 +1192,11 @@ class UsageAuditStore:
                     "format": STORE_FORMAT,
                     "record_type": tier,
                     "schema_major": 1,
-                    "schema_minor": 0,
+                    "schema_minor": 0 if tier == "events" else ROLLUP_SCHEMA_MINOR,
                     "codec": "jsonl+gzip",
                     "day": day.isoformat(),
                     "record_count": count,
+                    **({"rollup_origin": origin} if origin else {}),
                     "uncompressed_sha256": digest.hexdigest(),
                 },
                 self.file_mode,
@@ -1223,8 +1296,10 @@ class UsageAuditStore:
         max_records: Optional[int],
         seen: set,
         decoder: Callable[[dict], Optional[Tuple[tuple, dict]]],
+        scan: Optional[RollupScan] = None,
     ) -> Iterator[Tuple[tuple, dict]]:
-        raw_records = self._read_jsonl(path)
+        source = self._read_jsonl(path)
+        raw_records = scan.bounded(source) if scan else source
         try:
             if not newest_first:
                 for raw in raw_records:
@@ -1247,7 +1322,7 @@ class UsageAuditStore:
             for key in reversed(latest):
                 yield key, latest[key]
         finally:
-            close = getattr(raw_records, "close", None)
+            close = getattr(source, "close", None)
             if close is not None:
                 close()
 
@@ -1272,7 +1347,7 @@ class UsageAuditStore:
             if versioned:
                 self.last_warnings.append(f"skipped invalid event in {path}: {exc}")
             return None
-        if not _in_range(timestamp, start, end) or (uid is not None and record.get("uid") != uid):
+        if not _in_range(timestamp, start, end, inclusive_end=True) or (uid is not None and record.get("uid") != uid):
             return None
         if gpu is not None and record.get("gpu") != gpu:
             return None
@@ -1288,6 +1363,8 @@ class UsageAuditStore:
         uid: Optional[int],
         gpu: Optional[int],
         versioned: bool,
+        scan: Optional[RollupScan] = None,
+        minute: bool = False,
     ) -> Optional[Tuple[tuple, dict]]:
         try:
             if versioned and int(raw.get("v", ROLLUP_SCHEMA_VERSION)) > ROLLUP_SCHEMA_VERSION:
@@ -1295,15 +1372,26 @@ class UsageAuditStore:
                 return None
             record = decode_rollup(raw, self.username_for_uid)
             timestamp = parse_iso(str(record["window_start"]))
+            finish = parse_iso(str(record["window_end"]))
+            if finish <= timestamp:
+                raise ValueError("nonpositive rollup duration")
         except (KeyError, OSError, OverflowError, TypeError, ValueError) as exc:
             if versioned:
                 self.last_warnings.append(f"skipped invalid rollup in {path}: {exc}")
             return None
-        if not _in_range(timestamp, start, end) or (uid is not None and record.get("uid") != uid):
+        if not _in_range(timestamp, start, end) or (gpu is not None and record.get("gpu") != gpu):
             return None
-        if gpu is not None and record.get("gpu") != gpu:
-            return None
-        return _public_rollup_key(record), record
+        matches = uid is None or record.get("uid") == uid
+        if scan is not None:
+            if end is not None and finish > end:
+                if matches:
+                    scan.clipped = True
+                if not minute:
+                    return None
+            # Keep only a presence bit for the empty-user diagnostic. Never
+            # expose another UID's record or do a second, unfiltered scan.
+            scan.has_samples = True
+        return (_public_rollup_key(record), record) if matches else None
 
     def _scan_closed_stream(self, raw, path: Path) -> tuple[str, int]:
         digest = hashlib.sha256()
@@ -1628,11 +1716,16 @@ def _day_end(day: date) -> datetime:
     return _day_start(day) + timedelta(days=1)
 
 
-def _in_range(value: datetime, start: Optional[datetime], end: Optional[datetime]) -> bool:
+def _in_range(
+    value: datetime, start: Optional[datetime], end: Optional[datetime], *, inclusive_end: bool = False
+) -> bool:
     normalized = value.astimezone(timezone.utc)
     if start is not None and normalized < start.astimezone(timezone.utc):
         return False
-    return end is None or normalized <= end.astimezone(timezone.utc)
+    if end is None:
+        return True
+    stop = end.astimezone(timezone.utc)
+    return normalized <= stop if inclusive_end else normalized < stop
 
 
 def _atomic_write_json(
@@ -1765,7 +1858,7 @@ def _event_storage_key(record: dict) -> tuple:
 def _rollup_storage_key(record: dict) -> tuple:
     record_id = str(record.get("id", ""))
     if record_id:
-        return ("id", record_id)
+        return ("id", _stored_node_id(record), record_id)
     return (
         record.get("t"),
         record.get("d"),
@@ -1773,7 +1866,7 @@ def _rollup_storage_key(record: dict) -> tuple:
         record.get("u"),
         record.get("s"),
         _stored_node_id(record),
-        tuple(record.get("r", [])),
+        tuple(sorted(str(value) for value in record.get("r", []))),
     )
 
 
@@ -1793,18 +1886,7 @@ def _public_event_key(record: dict) -> tuple:
 
 
 def _public_rollup_key(record: dict) -> tuple:
-    record_id = str(record.get("record_id", ""))
-    if record_id:
-        return ("id", record_id)
-    return (
-        record.get("window_start"),
-        record.get("window_end"),
-        record.get("gpu"),
-        record.get("uid"),
-        record.get("status"),
-        record_node_id(record),
-        tuple(record.get("reservation_ids", [])),
-    )
+    return (record_node_id(record), str(record.get("record_id") or rollup_id(record)))
 
 
 def _stored_node_id(record: dict) -> str:
@@ -1834,6 +1916,20 @@ def _verify_closed_partition(path: Path) -> None:
         str(metadata.get("uncompressed_sha256", "")),
         int(metadata.get("record_count", -1)),
     )
+
+
+def _rollup_origin(metadata: dict) -> Optional[str]:
+    value = metadata.get("rollup_origin")
+    if not isinstance(value, str):
+        return None
+    tier, _, digest = value.partition(":")
+    if tier not in TIER_FOR_RESOLUTION.values() or len(digest) != 64:
+        return None
+    return value if all(ch in "0123456789abcdef" for ch in digest) else None
+
+
+def _partition_line(record: dict) -> bytes:
+    return (json.dumps(record, ensure_ascii=False, separators=(",", ":"), sort_keys=True) + "\n").encode("utf-8")
 
 
 def _plain_partition_digest(path: Path) -> tuple[str, int]:

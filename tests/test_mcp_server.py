@@ -18,6 +18,10 @@ from bk.storage import LedgerStore
 class McpBackendTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
+        devices = Path(__file__).resolve().parent / "fixtures" / "two_idle_gpus.json"
+        sim = mock.patch.dict(os.environ, {"BK_GPU_SIM_FILE": str(devices)})
+        sim.start()
+        self.addCleanup(sim.stop)
         self.data_dir = Path(self.tmp.name) / "data"
         self.config = Config(
             data_dir=self.data_dir,

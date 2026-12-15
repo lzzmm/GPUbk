@@ -276,19 +276,23 @@ class _NvmlSampler:
         last_seen = self.last_process_sample.get(index, 0)
         try:
             samples = query(handle, last_seen)
-        except Exception:
-            return {}, False
-        latest: Dict[int, Tuple[int, int]] = {}
+        except Exception as exc:
+            # NVML uses NOT_FOUND when the interval contains no samples.
+            # Keep capability distinct from a valid reading, including 0%.
+            no_samples = getattr(self.nvml, "NVMLError_NotFound", None)
+            return {}, isinstance(no_samples, type) and isinstance(exc, no_samples)
+        latest: Dict[int, Tuple[int, Optional[int]]] = {}
         newest_timestamp = last_seen
         for sample in samples:
             pid = int(sample.pid)
             timestamp = int(sample.timeStamp)
-            sm_util = int(sample.smUtil)
+            value = getattr(sample, "smUtil", None)
+            sm_util = value if type(value) is int and 0 <= value <= 100 else None
             if pid not in latest or timestamp >= latest[pid][0]:
                 latest[pid] = (timestamp, sm_util)
             newest_timestamp = max(newest_timestamp, timestamp)
         self.last_process_sample[index] = newest_timestamp
-        return {pid: value for pid, (_timestamp, value) in latest.items()}, True
+        return {pid: value for pid, (_, value) in latest.items() if value is not None}, True
 
     def _running_processes(
         self, handle, utilization: Dict[int, int]

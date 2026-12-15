@@ -23,6 +23,7 @@ from .timeparse import parse_duration_seconds, parse_iso, to_iso, utc_now
 from .usage_api import (
     MAX_QUERY_RECORDS,
     UsageQueryService,
+    _sample_coverage,
     summarize_public_rollups,
 )
 from .usage_schema import USAGE_API_VERSION, parse_resolution, resolution_label
@@ -704,6 +705,7 @@ def _slice_samples(
     return {
         **payload,
         "query": query,
+        "coverage": _sample_coverage(records, start, end),
         "records": list(records),
         "truncated": False,
     }
@@ -717,6 +719,7 @@ def _users_from_samples(payload: dict) -> dict:
         "node": payload.get("node"),
         "collector": payload.get("collector"),
         "query": dict(payload.get("query", {})),
+        "coverage": dict(payload.get("coverage", {})),
         "users": summarize_public_rollups(payload.get("records", [])),
         "truncated": False,
         "warnings": list(payload.get("warnings", [])),
